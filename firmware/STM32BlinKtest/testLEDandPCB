@@ -1,0 +1,810 @@
+
+/* =========================================
+   DREAMHALO
+   PCB LED Diagnostic v2.1
+
+   MCU: STM32L476RG
+   LED: WS2812B
+   Data: PA8 / D7
+   Timer: TIM1 Channel 1
+   Method: PWM + DMA
+
+   RTC and ToF temporarily bypassed
+   ========================================= */
+
+#include "main.h"
+#include <stdio.h>
+#include <string.h>
+
+/* =========================================
+   LED CONFIGURATION
+   ========================================= */
+
+#define LED_COUNT           60U
+#define TEST_LED_COUNT       5U
+
+#define BITS_PER_LED        24U
+#define RESET_SLOTS        300U
+
+#define PWM_PERIOD         100U
+#define PWM_ZERO            32U
+#define PWM_ONE             64U
+
+#define TEST_BRIGHTNESS     32U
+#define COLOR_HOLD_MS     2000U
+
+#define PWM_BUFFER_SIZE \
+    ((LED_COUNT * BITS_PER_LED) + RESET_SLOTS)
+
+/* =========================================
+   PERIPHERAL HANDLES
+   ========================================= */
+
+TIM_HandleTypeDef htim1;
+DMA_HandleTypeDef hdma_tim1_ch1;
+UART_HandleTypeDef huart2;
+
+/* Retained for generated project files */
+
+I2C_HandleTypeDef hi2c1;
+
+/* =========================================
+   FUNCTION PROTOTYPES
+   ========================================= */
+
+void SystemClock_Config(void);
+
+static void MX_GPIO_Init(void);
+static void MX_DMA_Init(void);
+static void MX_TIM1_Init(void);
+static void MX_USART2_UART_Init(void);
+
+/* =========================================
+   LED DATA STRUCTURE
+   ========================================= */
+
+typedef struct
+{
+    uint8_t red;
+    uint8_t green;
+    uint8_t blue;
+
+} LED_Color;
+
+/* =========================================
+   GLOBAL VARIABLES
+   ========================================= */
+
+static LED_Color leds[LED_COUNT];
+
+static uint16_t pwmData[PWM_BUFFER_SIZE];
+
+static volatile uint8_t dmaComplete = 0;
+
+/* =========================================
+   UART COMMUNICATION
+   ========================================= */
+
+static void UART_Print(const char *message)
+{
+    HAL_UART_Transmit(
+        &huart2,
+        (uint8_t *)message,
+        (uint16_t)strlen(message),
+        100
+    );
+}
+
+/* =========================================
+   SET INDIVIDUAL LED COLOR
+   ========================================= */
+
+static void LED_SetPixel(
+    uint16_t index,
+    uint8_t red,
+    uint8_t green,
+    uint8_t blue)
+{
+    if (index >= LED_COUNT)
+    {
+        return;
+    }
+
+    leds[index].red = red;
+    leds[index].green = green;
+    leds[index].blue = blue;
+}
+
+/* =========================================
+   CLEAR ALL LED COLOR VALUES
+   ========================================= */
+
+static void LED_Clear(void)
+{
+    for (uint16_t i = 0; i < LED_COUNT; i++)
+    {
+        LED_SetPixel(i, 0, 0, 0);
+    }
+}
+
+/* =========================================
+   ENCODE LED DATA INTO PWM BUFFER
+
+   WS2812B transmission order:
+   Green, Red, Blue (GRB)
+
+   Most significant bit transmitted first.
+   ========================================= */
+
+static void LED_EncodePWM(void)
+{
+    uint32_t index = 0;
+
+    for (uint16_t i = 0; i < LED_COUNT; i++)
+    {
+        uint32_t color =
+            ((uint32_t)leds[i].green << 16) |
+            ((uint32_t)leds[i].red << 8) |
+            ((uint32_t)leds[i].blue);
+
+        for (int bit = 23; bit >= 0; bit--)
+        {
+            if (color & (1UL << bit))
+            {
+                pwmData[index++] = PWM_ONE;
+            }
+            else
+            {
+                pwmData[index++] = PWM_ZERO;
+            }
+        }
+    }
+
+    /* Reset/latch interval */
+
+    for (uint16_t i = 0; i < RESET_SLOTS; i++)
+    {
+        pwmData[index++] = 0;
+    }
+}
+
+/* =========================================
+   TRANSMIT LED DATA USING PWM + DMA
+   ========================================= */
+
+static uint8_t LED_Show(void)
+{
+    LED_EncodePWM();
+
+    dmaComplete = 0;
+
+    __HAL_TIM_SET_COUNTER(&htim1, 0);
+
+    __HAL_TIM_SET_COMPARE(
+        &htim1,
+        TIM_CHANNEL_1,
+        0
+    );
+
+    HAL_StatusTypeDef result =
+        HAL_TIM_PWM_Start_DMA(
+            &htim1,
+            TIM_CHANNEL_1,
+            (uint32_t *)pwmData,
+            PWM_BUFFER_SIZE
+        );
+
+    if (result != HAL_OK)
+    {
+        UART_Print(
+            "[FAIL] Unable to start PWM DMA\r\n"
+        );
+
+        return 0;
+    }
+
+    uint32_t startTick = HAL_GetTick();
+
+    /* Wait for DMA completion */
+
+    while (!dmaComplete)
+    {
+        if (HAL_GetTick() - startTick > 100U)
+        {
+            HAL_TIM_PWM_Stop_DMA(
+                &htim1,
+                TIM_CHANNEL_1
+            );
+
+            __HAL_TIM_SET_COMPARE(
+                &htim1,
+                TIM_CHANNEL_1,
+                0
+            );
+
+            UART_Print(
+                "[FAIL] PWM DMA timeout\r\n"
+            );
+
+            return 0;
+        }
+    }
+
+    HAL_TIM_PWM_Stop_DMA(
+        &htim1,
+        TIM_CHANNEL_1
+    );
+
+    __HAL_TIM_SET_COMPARE(
+        &htim1,
+        TIM_CHANNEL_1,
+        0
+    );
+
+    /* Additional reset interval */
+
+    HAL_Delay(1);
+
+    UART_Print(
+        "[PASS] PWM DMA transmission complete\r\n"
+    );
+
+    return 1;
+}
+
+/* =========================================
+   DMA COMPLETION CALLBACK
+   ========================================= */
+
+void HAL_TIM_PWM_PulseFinishedCallback(
+    TIM_HandleTypeDef *htim)
+{
+    if (htim->Instance == TIM1 &&
+        htim->Channel == HAL_TIM_ACTIVE_CHANNEL_1)
+    {
+        dmaComplete = 1;
+    }
+}
+
+/* =========================================
+   SET FIRST FIVE LEDS
+   ========================================= */
+
+static void LED_TestColor(
+    const char *name,
+    uint8_t red,
+    uint8_t green,
+    uint8_t blue)
+{
+    char message[128];
+
+    LED_Clear();
+
+    for (uint16_t i = 0;
+         i < TEST_LED_COUNT;
+         i++)
+    {
+        LED_SetPixel(
+            i,
+            red,
+            green,
+            blue
+        );
+    }
+
+    UART_Print(
+        "\r\n--------------------------------\r\n"
+    );
+
+    snprintf(
+        message,
+        sizeof(message),
+        "Testing color: %s\r\n",
+        name
+    );
+
+    UART_Print(message);
+
+    snprintf(
+        message,
+        sizeof(message),
+        "RGB: %u, %u, %u\r\n",
+        (unsigned)red,
+        (unsigned)green,
+        (unsigned)blue
+    );
+
+    UART_Print(message);
+
+    snprintf(
+        message,
+        sizeof(message),
+        "Active test pixels: %u\r\n",
+        (unsigned)TEST_LED_COUNT
+    );
+
+    UART_Print(message);
+
+    if (LED_Show())
+    {
+        UART_Print(
+            "LED command transmitted\r\n"
+        );
+
+        UART_Print(
+            "Check physical LED illumination\r\n"
+        );
+    }
+
+    HAL_Delay(COLOR_HOLD_MS);
+}
+
+/* =========================================
+   MAIN PROGRAM
+   ========================================= */
+
+int main(void)
+{
+    HAL_Init();
+
+    SystemClock_Config();
+
+    MX_GPIO_Init();
+    MX_DMA_Init();
+    MX_TIM1_Init();
+    MX_USART2_UART_Init();
+
+    HAL_Delay(1000);
+
+    UART_Print("\r\n");
+
+    UART_Print(
+        "================================\r\n"
+    );
+
+    UART_Print(
+        "DreamHalo PCB LED Diagnostic\r\n"
+    );
+
+    UART_Print(
+        "Firmware Version: 2.1\r\n"
+    );
+
+    UART_Print(
+        "================================\r\n"
+    );
+
+    UART_Print("MCU: STM32L476RG\r\n");
+
+    UART_Print("LED: WS2812B\r\n");
+
+    UART_Print("Data pin: PA8 / D7\r\n");
+
+    UART_Print("Timer: TIM1 Channel 1\r\n");
+
+    UART_Print("System clock: 80 MHz\r\n");
+
+    UART_Print("PWM frequency: 800 kHz\r\n");
+
+    UART_Print("PWM zero: 32 counts\r\n");
+
+    UART_Print("PWM one: 64 counts\r\n");
+
+    UART_Print("Total LED count: 60\r\n");
+
+    UART_Print("Active test LEDs: 5\r\n");
+
+    UART_Print("Test brightness: 32/255\r\n");
+
+    UART_Print("RTC bypassed\r\n");
+
+    UART_Print("ToF bypassed\r\n");
+
+    UART_Print("PWM DMA enabled\r\n");
+
+    UART_Print(
+        "================================\r\n"
+    );
+
+    /* Start with all LEDs off */
+
+    LED_Clear();
+
+    LED_Show();
+
+    HAL_Delay(1000);
+
+    UART_Print(
+        "\r\nStarting LED color sequence...\r\n"
+    );
+
+    /* =====================================
+       MAIN TEST LOOP
+       ===================================== */
+
+    while (1)
+    {
+        /* Red */
+
+        LED_TestColor(
+            "RED",
+            TEST_BRIGHTNESS,
+            0,
+            0
+        );
+
+        /* Green */
+
+        LED_TestColor(
+            "GREEN",
+            0,
+            TEST_BRIGHTNESS,
+            0
+        );
+
+        /* Blue */
+
+        LED_TestColor(
+            "BLUE",
+            0,
+            0,
+            TEST_BRIGHTNESS
+        );
+
+        /* DreamHalo purple */
+
+        LED_TestColor(
+            "PURPLE",
+            16,
+            0,
+            TEST_BRIGHTNESS
+        );
+
+        /* Warm amber */
+
+        LED_TestColor(
+            "AMBER",
+            TEST_BRIGHTNESS,
+            20,
+            5
+        );
+
+        /* White */
+
+        LED_TestColor(
+            "WHITE",
+            TEST_BRIGHTNESS,
+            TEST_BRIGHTNESS,
+            TEST_BRIGHTNESS
+        );
+
+        /* Turn every LED off */
+
+        UART_Print(
+            "\r\nTesting color: OFF\r\n"
+        );
+
+        LED_Clear();
+
+        LED_Show();
+
+        HAL_Delay(COLOR_HOLD_MS);
+    }
+}
+
+/* =========================================
+   SYSTEM CLOCK CONFIGURATION
+
+   HSI = 16 MHz
+   PLLM = 1
+   PLLN = 10
+   PLLR = 2
+
+   SYSCLK = 80 MHz
+   ========================================= */
+
+void SystemClock_Config(void)
+{
+    RCC_OscInitTypeDef osc = {0};
+
+    RCC_ClkInitTypeDef clk = {0};
+
+    if (HAL_PWREx_ControlVoltageScaling(
+            PWR_REGULATOR_VOLTAGE_SCALE1)
+            != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    osc.OscillatorType =
+        RCC_OSCILLATORTYPE_HSI;
+
+    osc.HSIState = RCC_HSI_ON;
+
+    osc.HSICalibrationValue =
+        RCC_HSICALIBRATION_DEFAULT;
+
+    osc.PLL.PLLState = RCC_PLL_ON;
+
+    osc.PLL.PLLSource =
+        RCC_PLLSOURCE_HSI;
+
+    osc.PLL.PLLM = 1;
+
+    osc.PLL.PLLN = 10;
+
+    osc.PLL.PLLP = RCC_PLLP_DIV7;
+
+    osc.PLL.PLLQ = RCC_PLLQ_DIV2;
+
+    osc.PLL.PLLR = RCC_PLLR_DIV2;
+
+    if (HAL_RCC_OscConfig(&osc) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    clk.ClockType =
+        RCC_CLOCKTYPE_HCLK |
+        RCC_CLOCKTYPE_SYSCLK |
+        RCC_CLOCKTYPE_PCLK1 |
+        RCC_CLOCKTYPE_PCLK2;
+
+    clk.SYSCLKSource =
+        RCC_SYSCLKSOURCE_PLLCLK;
+
+    clk.AHBCLKDivider =
+        RCC_SYSCLK_DIV1;
+
+    clk.APB1CLKDivider =
+        RCC_HCLK_DIV1;
+
+    clk.APB2CLKDivider =
+        RCC_HCLK_DIV1;
+
+    if (HAL_RCC_ClockConfig(
+            &clk,
+            FLASH_LATENCY_4) != HAL_OK)
+    {
+        Error_Handler();
+    }
+}
+
+/* =========================================
+   TIM1 PWM INITIALIZATION
+
+   Timer clock: 80 MHz
+   Prescaler: 0
+   ARR: 99
+   PWM frequency: 800 kHz
+   ========================================= */
+
+static void MX_TIM1_Init(void)
+{
+    TIM_ClockConfigTypeDef clockConfig = {0};
+
+    TIM_MasterConfigTypeDef masterConfig = {0};
+
+    TIM_OC_InitTypeDef pwmConfig = {0};
+
+    TIM_BreakDeadTimeConfigTypeDef
+        breakConfig = {0};
+
+    htim1.Instance = TIM1;
+
+    htim1.Init.Prescaler = 0;
+
+    htim1.Init.CounterMode =
+        TIM_COUNTERMODE_UP;
+
+    htim1.Init.Period = PWM_PERIOD - 1U;
+
+    htim1.Init.ClockDivision =
+        TIM_CLOCKDIVISION_DIV1;
+
+    htim1.Init.RepetitionCounter = 0;
+
+    htim1.Init.AutoReloadPreload =
+        TIM_AUTORELOAD_PRELOAD_ENABLE;
+
+    if (HAL_TIM_Base_Init(&htim1) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    clockConfig.ClockSource =
+        TIM_CLOCKSOURCE_INTERNAL;
+
+    if (HAL_TIM_ConfigClockSource(
+            &htim1,
+            &clockConfig) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    if (HAL_TIM_PWM_Init(&htim1) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    masterConfig.MasterOutputTrigger =
+        TIM_TRGO_RESET;
+
+    masterConfig.MasterOutputTrigger2 =
+        TIM_TRGO2_RESET;
+
+    masterConfig.MasterSlaveMode =
+        TIM_MASTERSLAVEMODE_DISABLE;
+
+    if (HAL_TIMEx_MasterConfigSynchronization(
+            &htim1,
+            &masterConfig) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    pwmConfig.OCMode = TIM_OCMODE_PWM1;
+
+    pwmConfig.Pulse = 0;
+
+    pwmConfig.OCPolarity =
+        TIM_OCPOLARITY_HIGH;
+
+    pwmConfig.OCNPolarity =
+        TIM_OCNPOLARITY_HIGH;
+
+    pwmConfig.OCFastMode =
+        TIM_OCFAST_DISABLE;
+
+    pwmConfig.OCIdleState =
+        TIM_OCIDLESTATE_RESET;
+
+    pwmConfig.OCNIdleState =
+        TIM_OCNIDLESTATE_RESET;
+
+    if (HAL_TIM_PWM_ConfigChannel(
+            &htim1,
+            &pwmConfig,
+            TIM_CHANNEL_1) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    breakConfig.OffStateRunMode =
+        TIM_OSSR_DISABLE;
+
+    breakConfig.OffStateIDLEMode =
+        TIM_OSSI_DISABLE;
+
+    breakConfig.LockLevel =
+        TIM_LOCKLEVEL_OFF;
+
+    breakConfig.DeadTime = 0;
+
+    breakConfig.BreakState =
+        TIM_BREAK_DISABLE;
+
+    breakConfig.BreakPolarity =
+        TIM_BREAKPOLARITY_HIGH;
+
+    breakConfig.BreakFilter = 0;
+
+    breakConfig.Break2State =
+        TIM_BREAK2_DISABLE;
+
+    breakConfig.Break2Polarity =
+        TIM_BREAK2POLARITY_HIGH;
+
+    breakConfig.Break2Filter = 0;
+
+    breakConfig.AutomaticOutput =
+        TIM_AUTOMATICOUTPUT_DISABLE;
+
+    if (HAL_TIMEx_ConfigBreakDeadTime(
+            &htim1,
+            &breakConfig) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    HAL_TIM_MspPostInit(&htim1);
+}
+
+/* =========================================
+   DMA INITIALIZATION
+   ========================================= */
+
+static void MX_DMA_Init(void)
+{
+    __HAL_RCC_DMA1_CLK_ENABLE();
+
+    HAL_NVIC_SetPriority(
+        DMA1_Channel2_IRQn,
+        0,
+        0
+    );
+
+    HAL_NVIC_EnableIRQ(
+        DMA1_Channel2_IRQn
+    );
+}
+
+/* =========================================
+   USART2 INITIALIZATION
+   ========================================= */
+
+static void MX_USART2_UART_Init(void)
+{
+    huart2.Instance = USART2;
+
+    huart2.Init.BaudRate = 115200;
+
+    huart2.Init.WordLength =
+        UART_WORDLENGTH_8B;
+
+    huart2.Init.StopBits =
+        UART_STOPBITS_1;
+
+    huart2.Init.Parity =
+        UART_PARITY_NONE;
+
+    huart2.Init.Mode =
+        UART_MODE_TX_RX;
+
+    huart2.Init.HwFlowCtl =
+        UART_HWCONTROL_NONE;
+
+    huart2.Init.OverSampling =
+        UART_OVERSAMPLING_16;
+
+    huart2.Init.OneBitSampling =
+        UART_ONE_BIT_SAMPLE_DISABLE;
+
+    huart2.AdvancedInit.AdvFeatureInit =
+        UART_ADVFEATURE_NO_INIT;
+
+    if (HAL_UART_Init(&huart2) != HAL_OK)
+    {
+        Error_Handler();
+    }
+}
+
+/* =========================================
+   GPIO INITIALIZATION
+   ========================================= */
+
+static void MX_GPIO_Init(void)
+{
+    __HAL_RCC_GPIOC_CLK_ENABLE();
+
+    __HAL_RCC_GPIOH_CLK_ENABLE();
+
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+}
+
+/* =========================================
+   ERROR HANDLER
+   ========================================= */
+
+void Error_Handler(void)
+{
+    __disable_irq();
+
+    while (1)
+    {
+    }
+}
+
+#ifdef USE_FULL_ASSERT
+
+void assert_failed(
+    uint8_t *file,
+    uint32_t line)
+{
+    (void)file;
+    (void)line;
+}
+
+#endif
