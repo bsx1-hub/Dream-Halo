@@ -1,0 +1,1689 @@
+
+/* ==================================================
+   DREAMHALO - FINAL PRESENTATION
+   Biance Xu
+   ECE 1895 - Junior Design Fundamentals
+
+   STM32 NUCLEO-L476RG
+   VL53L1X Time-of-Flight Sensor
+   DS3231 Real-Time Clock
+   60 WS2812B LEDs
+   SN74AHCT125N Level Shifter
+
+   I2C1 SCL: PB8 / D15
+   I2C1 SDA: PB9 / D14
+   LED DATA: PA8 / D7
+   TIM1_CH1 PWM + DMA
+   USART2: 115200 baud
+   ================================================== */
+
+#include "main.h"
+#include "VL53L1X_api.h"
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+
+/* USER CONFIGURATION */
+
+#define DEMO_MODE               1
+
+#define LED_COUNT               60U
+#define ACTIVE_LED_COUNT        60U
+#define LED_MAX_OUTPUT          32U
+
+#define DEMO_DREAM_SECONDS      15U
+#define DEMO_SUNRISE_SECONDS    30U
+#define DEMO_GESTURE_SECONDS    60U
+
+#define DEMO_TOTAL_SECONDS \
+    (DEMO_DREAM_SECONDS + \
+     DEMO_SUNRISE_SECONDS + \
+     DEMO_GESTURE_SECONDS)
+
+/* RTC CONFIGURATION */
+
+#define DS3231_ADDR             (0x68U << 1)
+
+#define RTC_TIME_REG            0x00U
+#define RTC_CONTROL_REG         0x0EU
+#define RTC_STATUS_REG          0x0FU
+
+#define DREAM_START_HOUR        22U
+#define SUNRISE_START_HOUR      6U
+#define SUNRISE_DURATION_MIN    30U
+
+/* GESTURE CONFIGURATION */
+
+#define TOF_ADDR                (0x29U << 1)
+
+#define GESTURE_MIN_MM          80U
+#define GESTURE_MAX_MM          300U
+
+#define GESTURE_ALPHA           0.20f
+#define GESTURE_GAMMA           2.20f
+#define GESTURE_INITIAL         50U
+
+#define TOF_TIMING_BUDGET       50U
+#define TOF_INTERMEASUREMENT    100U
+#define TOF_STALE_TIMEOUT       500U
+
+/* LIGHTING CONFIGURATION */
+
+#define DREAM_RED               80U
+#define DREAM_GREEN             0U
+#define DREAM_BLUE              180U
+
+#define SUNRISE_RED             255U
+#define SUNRISE_GREEN           180U
+#define SUNRISE_BLUE            80U
+
+/* WS2812B CONFIGURATION */
+
+#define PWM_PERIOD              100U
+#define PWM_ZERO                32U
+#define PWM_ONE                 64U
+#define RESET_SLOTS             300U
+
+#define PWM_BUFFER_SIZE \
+    ((LED_COUNT * 24U) + RESET_SLOTS)
+
+#define LED_UPDATE_MS           50U
+#define UART_UPDATE_MS          1000U
+
+/* PERIPHERAL HANDLES */
+
+I2C_HandleTypeDef hi2c1;
+TIM_HandleTypeDef htim1;
+DMA_HandleTypeDef hdma_tim1_ch1;
+UART_HandleTypeDef huart2;
+
+/* FUNCTION PROTOTYPES */
+
+void SystemClock_Config(void);
+
+static void MX_GPIO_Init(void);
+static void MX_DMA_Init(void);
+static void MX_I2C1_Init(void);
+static void MX_TIM1_Init(void);
+static void MX_USART2_UART_Init(void);
+
+/* OPERATING MODES */
+
+typedef enum
+{
+    MODE_DREAM = 0,
+    MODE_SUNRISE,
+    MODE_GESTURE
+} DreamHaloMode;
+
+/* LIGHTING STATE */
+
+typedef struct
+{
+    DreamHaloMode mode;
+
+    uint8_t brightness;
+
+    uint8_t red;
+    uint8_t green;
+    uint8_t blue;
+
+    uint8_t progress;
+
+} LightingState;
+
+static LightingState lighting;
+
+/* GLOBAL VARIABLES */
+
+static uint16_t pwmData[PWM_BUFFER_SIZE];
+
+static volatile uint8_t dmaComplete = 0;
+
+static uint8_t rtcAvailable = 0;
+static uint8_t rtcValid = 0;
+
+static uint8_t tofAvailable = 0;
+
+static uint8_t gestureDetected = 0;
+
+static uint16_t gestureDistance = 0;
+
+static uint8_t gestureRangeStatus = 255;
+
+static float filteredBrightness =
+    GESTURE_INITIAL;
+
+static uint8_t gestureBrightness =
+    GESTURE_INITIAL;
+
+static uint32_t demoStartTick = 0;
+
+static uint32_t lastPrintTick = 0;
+
+static uint32_t lastLEDUpdateTick = 0;
+
+static uint32_t lastToFSampleTick = 0;
+
+static uint32_t rtcSeconds = 0;
+
+static uint8_t outputRed = 0;
+static uint8_t outputGreen = 0;
+static uint8_t outputBlue = 0;
+
+static uint8_t ledTransmissionOK = 0;
+
+/* ==================================================
+   UART COMMUNICATION
+   ================================================== */
+
+static void UART_Print(const char *message)
+{
+    HAL_UART_Transmit(
+        &huart2,
+        (uint8_t *)message,
+        (uint16_t)strlen(message),
+        100
+    );
+}
+
+/* ==================================================
+   I2C DEVICE SCANNER
+   ================================================== */
+
+static void I2C_Scan(void)
+{
+    char message[64];
+
+    UART_Print("\r\nScanning I2C bus...\r\n");
+
+    for (uint8_t address = 8;
+         address < 0x78;
+         address++)
+    {
+        if (HAL_I2C_IsDeviceReady(
+                &hi2c1,
+                address << 1,
+                2,
+                10) == HAL_OK)
+        {
+            snprintf(
+                message,
+                sizeof(message),
+                "[FOUND] I2C address: 0x%02X\r\n",
+                (unsigned)address
+            );
+
+            UART_Print(message);
+        }
+    }
+
+    UART_Print("I2C scan complete\r\n");
+}
+
+/* ==================================================
+   RTC FUNCTIONS
+   ================================================== */
+
+static uint8_t BCD_To_Dec(uint8_t value)
+{
+    return ((value >> 4) * 10U) +
+           (value & 0x0FU);
+}
+
+static HAL_StatusTypeDef RTC_Read(
+    uint8_t reg,
+    uint8_t *data,
+    uint16_t length)
+{
+    return HAL_I2C_Mem_Read(
+        &hi2c1,
+        DS3231_ADDR,
+        reg,
+        I2C_MEMADD_SIZE_8BIT,
+        data,
+        length,
+        100
+    );
+}
+
+static HAL_StatusTypeDef RTC_Write(
+    uint8_t reg,
+    uint8_t *data,
+    uint16_t length)
+{
+    return HAL_I2C_Mem_Write(
+        &hi2c1,
+        DS3231_ADDR,
+        reg,
+        I2C_MEMADD_SIZE_8BIT,
+        data,
+        length,
+        100
+    );
+}
+
+static uint8_t RTC_Init(void)
+{
+    uint8_t control;
+    uint8_t status;
+
+    if (HAL_I2C_IsDeviceReady(
+            &hi2c1,
+            DS3231_ADDR,
+            3,
+            100) != HAL_OK)
+    {
+        UART_Print(
+            "[FAIL] DS3231 not detected\r\n"
+        );
+
+        return 0;
+    }
+
+    UART_Print(
+        "[PASS] DS3231 detected\r\n"
+    );
+
+    if (RTC_Read(
+            RTC_CONTROL_REG,
+            &control,
+            1) != HAL_OK)
+    {
+        return 0;
+    }
+
+    /* Enable oscillator */
+
+    control &= (uint8_t)~0x80U;
+
+    if (RTC_Write(
+            RTC_CONTROL_REG,
+            &control,
+            1) != HAL_OK)
+    {
+        return 0;
+    }
+
+    if (RTC_Read(
+            RTC_STATUS_REG,
+            &status,
+            1) != HAL_OK)
+    {
+        return 0;
+    }
+
+    if (status & 0x80U)
+    {
+        UART_Print(
+            "[WARN] RTC clock not valid\r\n"
+        );
+    }
+
+    UART_Print(
+        "Preserving existing RTC time\r\n"
+    );
+
+    return 1;
+}
+
+/* READ CURRENT TIME */
+
+static uint8_t RTC_GetClock(
+    uint32_t *secondsSinceMidnight)
+{
+    uint8_t data[7];
+    uint8_t status;
+
+    if (!rtcAvailable)
+    {
+        return 0;
+    }
+
+    if (RTC_Read(
+            RTC_TIME_REG,
+            data,
+            7) != HAL_OK)
+    {
+        return 0;
+    }
+
+    if (RTC_Read(
+            RTC_STATUS_REG,
+            &status,
+            1) != HAL_OK)
+    {
+        return 0;
+    }
+
+    uint8_t second =
+        BCD_To_Dec(data[0] & 0x7FU);
+
+    uint8_t minute =
+        BCD_To_Dec(data[1] & 0x7FU);
+
+    uint8_t hour;
+
+    /* Handle 12-hour and 24-hour formats */
+
+    if (data[2] & 0x40U)
+    {
+        hour =
+            BCD_To_Dec(data[2] & 0x1FU);
+
+        hour %= 12U;
+
+        if (data[2] & 0x20U)
+        {
+            hour += 12U;
+        }
+    }
+    else
+    {
+        hour =
+            BCD_To_Dec(data[2] & 0x3FU);
+    }
+
+    if (hour > 23U ||
+        minute > 59U ||
+        second > 59U)
+    {
+        return 0;
+    }
+
+    *secondsSinceMidnight =
+        (uint32_t)hour * 3600U +
+        (uint32_t)minute * 60U +
+        second;
+
+    if (status & 0x80U)
+    {
+        return 0;
+    }
+
+    return 1;
+}
+
+/* ==================================================
+   VL53L1X INITIALIZATION
+   ================================================== */
+
+static uint8_t TOF_Init(void)
+{
+    uint8_t bootState = 0;
+
+    if (HAL_I2C_IsDeviceReady(
+            &hi2c1,
+            TOF_ADDR,
+            3,
+            100) != HAL_OK)
+    {
+        UART_Print(
+            "[FAIL] VL53L1X not detected\r\n"
+        );
+
+        return 0;
+    }
+
+    UART_Print(
+        "[PASS] VL53L1X detected\r\n"
+    );
+
+    uint32_t start = HAL_GetTick();
+
+    while (!bootState)
+    {
+        if (VL53L1X_BootState(
+                TOF_ADDR,
+                &bootState) != 0)
+        {
+            UART_Print(
+                "[FAIL] ToF boot communication\r\n"
+            );
+
+            return 0;
+        }
+
+        if (HAL_GetTick() - start > 2000U)
+        {
+            UART_Print(
+                "[FAIL] ToF boot timeout\r\n"
+            );
+
+            return 0;
+        }
+
+        HAL_Delay(10);
+    }
+
+    if (VL53L1X_SensorInit(TOF_ADDR) != 0)
+    {
+        UART_Print(
+            "[FAIL] ToF initialization\r\n"
+        );
+
+        return 0;
+    }
+
+    if (VL53L1X_SetDistanceMode(
+            TOF_ADDR, 1) != 0)
+    {
+        return 0;
+    }
+
+    if (VL53L1X_SetTimingBudgetInMs(
+            TOF_ADDR,
+            TOF_TIMING_BUDGET) != 0)
+    {
+        return 0;
+    }
+
+    if (VL53L1X_SetInterMeasurementInMs(
+            TOF_ADDR,
+            TOF_INTERMEASUREMENT) != 0)
+    {
+        return 0;
+    }
+
+    if (VL53L1X_StartRanging(
+            TOF_ADDR) != 0)
+    {
+        UART_Print(
+            "[FAIL] ToF ranging\r\n"
+        );
+
+        return 0;
+    }
+
+    lastToFSampleTick = HAL_GetTick();
+
+    UART_Print(
+        "[PASS] ToF ranging started\r\n"
+    );
+
+    return 1;
+}
+
+/* ==================================================
+   GESTURE BRIGHTNESS MAPPING
+   ================================================== */
+
+static uint8_t Distance_To_Brightness(
+    uint16_t distance)
+{
+    float normalized =
+        ((float)GESTURE_MAX_MM -
+         (float)distance) /
+        ((float)GESTURE_MAX_MM -
+         (float)GESTURE_MIN_MM);
+
+    if (normalized < 0.0f)
+        normalized = 0.0f;
+
+    if (normalized > 1.0f)
+        normalized = 1.0f;
+
+    float corrected =
+        powf(normalized, GESTURE_GAMMA);
+
+    /* Maintain minimum visible brightness */
+
+    float brightness =
+        5.0f + 95.0f * corrected;
+
+    return (uint8_t)(brightness + 0.5f);
+}
+
+/* ==================================================
+   UPDATE GESTURE SENSOR
+   ================================================== */
+
+static void Gesture_Update(
+    uint8_t allowBrightnessUpdate)
+{
+    if (!tofAvailable)
+    {
+        gestureDetected = 0;
+        return;
+    }
+
+    uint8_t ready = 0;
+
+    uint32_t now = HAL_GetTick();
+
+    if (VL53L1X_CheckForDataReady(
+            TOF_ADDR,
+            &ready) != 0)
+    {
+        gestureDetected = 0;
+        return;
+    }
+
+    if (!ready)
+    {
+        if (now - lastToFSampleTick >
+            TOF_STALE_TIMEOUT)
+        {
+            gestureDetected = 0;
+        }
+
+        return;
+    }
+
+    uint16_t distance = 0;
+    uint8_t status = 255;
+
+    int distanceResult =
+        VL53L1X_GetDistance(
+            TOF_ADDR,
+            &distance
+        );
+
+    int statusResult =
+        VL53L1X_GetRangeStatus(
+            TOF_ADDR,
+            &status
+        );
+
+    VL53L1X_ClearInterrupt(TOF_ADDR);
+
+    if (distanceResult != 0 ||
+        statusResult != 0)
+    {
+        gestureDetected = 0;
+        return;
+    }
+
+    lastToFSampleTick = now;
+
+    gestureDistance = distance;
+
+    gestureRangeStatus = status;
+
+    if (status != 0 ||
+        distance < GESTURE_MIN_MM ||
+        distance > GESTURE_MAX_MM)
+    {
+        gestureDetected = 0;
+
+        /* Hold last brightness */
+
+        return;
+    }
+
+    gestureDetected = 1;
+
+    if (allowBrightnessUpdate)
+    {
+        float target =
+            Distance_To_Brightness(distance);
+
+        filteredBrightness =
+            GESTURE_ALPHA * target +
+            (1.0f - GESTURE_ALPHA) *
+            filteredBrightness;
+
+        gestureBrightness =
+            (uint8_t)(
+                filteredBrightness + 0.5f
+            );
+    }
+}
+
+/* ==================================================
+   WS2812B PWM ENCODING
+   ================================================== */
+
+static void LED_EncodePWM(
+    uint8_t red,
+    uint8_t green,
+    uint8_t blue)
+{
+    uint32_t index = 0;
+
+    for (uint16_t i = 0;
+         i < LED_COUNT;
+         i++)
+    {
+        uint32_t color = 0;
+
+        if (i < ACTIVE_LED_COUNT)
+        {
+            /* WS2812B uses GRB ordering */
+
+            color =
+                ((uint32_t)green << 16) |
+                ((uint32_t)red << 8) |
+                ((uint32_t)blue);
+        }
+
+        for (int bit = 23;
+             bit >= 0;
+             bit--)
+        {
+            if (color & (1UL << bit))
+            {
+                pwmData[index++] = PWM_ONE;
+            }
+            else
+            {
+                pwmData[index++] = PWM_ZERO;
+            }
+        }
+    }
+
+    for (uint16_t i = 0;
+         i < RESET_SLOTS;
+         i++)
+    {
+        pwmData[index++] = 0;
+    }
+}
+
+/* ==================================================
+   LED PWM + DMA TRANSMISSION
+   ================================================== */
+
+static uint8_t LED_Show(
+    uint8_t red,
+    uint8_t green,
+    uint8_t blue)
+{
+    if (red > LED_MAX_OUTPUT)
+        red = LED_MAX_OUTPUT;
+
+    if (green > LED_MAX_OUTPUT)
+        green = LED_MAX_OUTPUT;
+
+    if (blue > LED_MAX_OUTPUT)
+        blue = LED_MAX_OUTPUT;
+
+    LED_EncodePWM(red, green, blue);
+
+    dmaComplete = 0;
+
+    __HAL_TIM_SET_COUNTER(&htim1, 0);
+
+    __HAL_TIM_SET_COMPARE(
+        &htim1,
+        TIM_CHANNEL_1,
+        0
+    );
+
+    if (HAL_TIM_PWM_Start_DMA(
+            &htim1,
+            TIM_CHANNEL_1,
+            (uint32_t *)pwmData,
+            PWM_BUFFER_SIZE) != HAL_OK)
+    {
+        return 0;
+    }
+
+    uint32_t start = HAL_GetTick();
+
+    while (!dmaComplete)
+    {
+        if (HAL_GetTick() - start > 100U)
+        {
+            HAL_TIM_PWM_Stop_DMA(
+                &htim1,
+                TIM_CHANNEL_1
+            );
+
+            __HAL_TIM_SET_COMPARE(
+                &htim1,
+                TIM_CHANNEL_1,
+                0
+            );
+
+            return 0;
+        }
+    }
+
+    HAL_TIM_PWM_Stop_DMA(
+        &htim1,
+        TIM_CHANNEL_1
+    );
+
+    __HAL_TIM_SET_COMPARE(
+        &htim1,
+        TIM_CHANNEL_1,
+        0
+    );
+
+    HAL_Delay(1);
+
+    return 1;
+}
+
+/* DMA COMPLETION CALLBACK */
+
+void HAL_TIM_PWM_PulseFinishedCallback(
+    TIM_HandleTypeDef *htim)
+{
+    if (htim->Instance == TIM1 &&
+        htim->Channel ==
+            HAL_TIM_ACTIVE_CHANNEL_1)
+    {
+        dmaComplete = 1;
+    }
+}
+
+/* ==================================================
+   STARTUP LED DIAGNOSTIC
+   ================================================== */
+
+static void LED_TestColor(
+    const char *name,
+    uint8_t red,
+    uint8_t green,
+    uint8_t blue)
+{
+    UART_Print(name);
+    UART_Print("\r\n");
+
+    if (LED_Show(red, green, blue))
+    {
+        UART_Print(
+            "[PASS] DMA transmission\r\n"
+        );
+    }
+    else
+    {
+        UART_Print(
+            "[FAIL] DMA transmission\r\n"
+        );
+    }
+
+    HAL_Delay(1000);
+}
+
+static void LED_StartupTest(void)
+{
+    UART_Print(
+        "\r\n60 LED STARTUP TEST\r\n"
+    );
+
+    LED_TestColor("RED", 32, 0, 0);
+
+    LED_TestColor("GREEN", 0, 32, 0);
+
+    LED_TestColor("BLUE", 0, 0, 32);
+
+    LED_TestColor("PURPLE", 16, 0, 32);
+
+    LED_TestColor("WHITE", 32, 32, 32);
+
+    LED_Show(0, 0, 0);
+
+    HAL_Delay(500);
+
+    UART_Print(
+        "Verify physical illumination\r\n"
+    );
+}
+
+/* ==================================================
+   LED BRIGHTNESS SCALING
+   ================================================== */
+
+static uint8_t LED_ScaleChannel(
+    uint8_t channel,
+    uint8_t brightness)
+{
+    uint32_t value =
+        (uint32_t)channel *
+        brightness *
+        LED_MAX_OUTPUT;
+
+    return (uint8_t)(
+        (value + 12750U) / 25500U
+    );
+}
+
+static void LED_ApplyLighting(void)
+{
+    outputRed =
+        LED_ScaleChannel(
+            lighting.red,
+            lighting.brightness
+        );
+
+    outputGreen =
+        LED_ScaleChannel(
+            lighting.green,
+            lighting.brightness
+        );
+
+    outputBlue =
+        LED_ScaleChannel(
+            lighting.blue,
+            lighting.brightness
+        );
+
+    ledTransmissionOK =
+        LED_Show(
+            outputRed,
+            outputGreen,
+            outputBlue
+        );
+}
+
+/* ==================================================
+   MODE 1: DREAM
+   Purple breathing illumination
+   ================================================== */
+
+static void SetDreamMode(void)
+{
+    lighting.mode = MODE_DREAM;
+
+    uint32_t phase =
+        HAL_GetTick() % 4000U;
+
+    uint32_t level;
+
+    if (phase < 2000U)
+    {
+        level =
+            phase * 100U / 2000U;
+    }
+    else
+    {
+        level =
+            (4000U - phase) *
+            100U / 2000U;
+    }
+
+    lighting.brightness =
+        25U + 50U * level / 100U;
+
+    lighting.red = DREAM_RED;
+
+    lighting.green = DREAM_GREEN;
+
+    lighting.blue = DREAM_BLUE;
+
+    lighting.progress = 0;
+}
+
+/* ==================================================
+   MODE 2: SUNRISE
+   Gradual purple to warm illumination
+   ================================================== */
+
+static uint8_t Interpolate(
+    uint8_t start,
+    uint8_t end,
+    uint8_t progress)
+{
+    int32_t difference =
+        (int32_t)end -
+        (int32_t)start;
+
+    return (uint8_t)(
+        (int32_t)start +
+        difference * progress / 100
+    );
+}
+
+static void SetSunriseMode(
+    uint8_t progress)
+{
+    if (progress > 100U)
+        progress = 100U;
+
+    lighting.mode = MODE_SUNRISE;
+
+    lighting.progress = progress;
+
+    lighting.brightness =
+        Interpolate(
+            10,
+            100,
+            progress
+        );
+
+    lighting.red =
+        Interpolate(
+            DREAM_RED,
+            SUNRISE_RED,
+            progress
+        );
+
+    lighting.green =
+        Interpolate(
+            DREAM_GREEN,
+            SUNRISE_GREEN,
+            progress
+        );
+
+    lighting.blue =
+        Interpolate(
+            DREAM_BLUE,
+            SUNRISE_BLUE,
+            progress
+        );
+}
+
+/* ==================================================
+   MODE 3: GESTURE
+   Touchless brightness control
+   ================================================== */
+
+static void SetGestureMode(void)
+{
+    lighting.mode = MODE_GESTURE;
+
+    lighting.brightness =
+        gestureBrightness;
+
+    lighting.red = DREAM_RED;
+
+    lighting.green = DREAM_GREEN;
+
+    lighting.blue = DREAM_BLUE;
+
+    lighting.progress = 0;
+}
+
+/* ==================================================
+   ACCELERATED PRESENTATION SCHEDULE
+   ================================================== */
+
+static void UpdateDemoMode(void)
+{
+    uint32_t elapsed =
+        (HAL_GetTick() - demoStartTick)
+        / 1000U;
+
+    uint32_t cycle =
+        elapsed % DEMO_TOTAL_SECONDS;
+
+    if (cycle < DEMO_DREAM_SECONDS)
+    {
+        SetDreamMode();
+    }
+    else if (
+        cycle <
+        DEMO_DREAM_SECONDS +
+        DEMO_SUNRISE_SECONDS)
+    {
+        uint32_t sunriseElapsed =
+            cycle - DEMO_DREAM_SECONDS;
+
+        uint8_t progress =
+            sunriseElapsed * 100U /
+            (DEMO_SUNRISE_SECONDS - 1U);
+
+        SetSunriseMode(progress);
+    }
+    else
+    {
+        SetGestureMode();
+    }
+}
+
+/* ==================================================
+   NORMAL RTC SCHEDULE
+
+   10 PM - 6 AM: Dream
+   6 AM - 6:30 AM: Sunrise
+   6:30 AM - 10 PM: Gesture
+   ================================================== */
+
+static void UpdateNormalMode(
+    uint32_t seconds)
+{
+    uint32_t dreamStart =
+        DREAM_START_HOUR * 3600U;
+
+    uint32_t sunriseStart =
+        SUNRISE_START_HOUR * 3600U;
+
+    uint32_t sunriseDuration =
+        SUNRISE_DURATION_MIN * 60U;
+
+    uint32_t sunriseEnd =
+        sunriseStart + sunriseDuration;
+
+    if (seconds >= dreamStart ||
+        seconds < sunriseStart)
+    {
+        SetDreamMode();
+    }
+    else if (seconds < sunriseEnd)
+    {
+        uint8_t progress =
+            (seconds - sunriseStart) *
+            100U / sunriseDuration;
+
+        SetSunriseMode(progress);
+    }
+    else
+    {
+        SetGestureMode();
+    }
+}
+
+/* ==================================================
+   UART DIAGNOSTIC OUTPUT
+   ================================================== */
+
+static const char *ModeName(void)
+{
+    switch (lighting.mode)
+    {
+        case MODE_DREAM:
+            return "DREAM";
+
+        case MODE_SUNRISE:
+            return "SUNRISE";
+
+        case MODE_GESTURE:
+            return "GESTURE";
+
+        default:
+            return "UNKNOWN";
+    }
+}
+
+static void PrintLightingState(void)
+{
+    char message[512];
+
+    uint32_t hour =
+        rtcSeconds / 3600U;
+
+    uint32_t minute =
+        (rtcSeconds % 3600U) / 60U;
+
+    uint32_t second =
+        rtcSeconds % 60U;
+
+    UART_Print(
+        "\r\n==============================\r\n"
+    );
+
+    snprintf(
+        message,
+        sizeof(message),
+        "DREAMHALO STATUS\r\n"
+        "Mode: %s\r\n"
+        "RTC detected: %s\r\n"
+        "RTC valid: %s\r\n"
+        "RTC time: %02lu:%02lu:%02lu\r\n"
+        "ToF detected: %s\r\n"
+        "Distance: %u mm\r\n"
+        "Range status: %u\r\n"
+        "Gesture: %s\r\n"
+        "Gesture brightness: %u%%\r\n"
+        "Lighting brightness: %u%%\r\n"
+        "Sunrise progress: %u%%\r\n"
+        "Output RGB: %u, %u, %u\r\n"
+        "Active LEDs: %u / %u\r\n"
+        "PWM DMA: %s\r\n",
+
+        ModeName(),
+
+        rtcAvailable ? "YES" : "NO",
+
+        rtcValid ? "YES" : "NO",
+
+        (unsigned long)hour,
+        (unsigned long)minute,
+        (unsigned long)second,
+
+        tofAvailable ? "YES" : "NO",
+
+        (unsigned)gestureDistance,
+
+        (unsigned)gestureRangeStatus,
+
+        gestureDetected ?
+            "DETECTED" : "NONE",
+
+        (unsigned)gestureBrightness,
+
+        (unsigned)lighting.brightness,
+
+        (unsigned)lighting.progress,
+
+        (unsigned)outputRed,
+        (unsigned)outputGreen,
+        (unsigned)outputBlue,
+
+        (unsigned)ACTIVE_LED_COUNT,
+        (unsigned)LED_COUNT,
+
+        ledTransmissionOK ?
+            "PASS" : "FAIL"
+    );
+
+    UART_Print(message);
+
+    UART_Print(
+        "==============================\r\n"
+    );
+}
+
+/* ==================================================
+   MAIN PROGRAM
+   ================================================== */
+
+int main(void)
+{
+    HAL_Init();
+
+    SystemClock_Config();
+
+    MX_GPIO_Init();
+
+    MX_DMA_Init();
+
+    MX_I2C1_Init();
+
+    MX_TIM1_Init();
+
+    MX_USART2_UART_Init();
+
+    HAL_Delay(1000);
+
+    UART_Print(
+        "\r\n================================\r\n"
+        "DREAMHALO FINAL PRESENTATION\r\n"
+        "Biance Xu - ECE 1895\r\n"
+        "60 WS2812B LEDs\r\n"
+        "STM32 NUCLEO-L476RG\r\n"
+        "================================\r\n"
+    );
+
+    /* LED startup diagnostic */
+
+    LED_Show(0, 0, 0);
+
+    LED_StartupTest();
+
+    /* Detect sensors */
+
+    I2C_Scan();
+
+    /* Initialize RTC */
+
+    rtcAvailable = RTC_Init();
+
+    if (rtcAvailable)
+    {
+        rtcValid =
+            RTC_GetClock(&rtcSeconds);
+    }
+
+    /* Initialize ToF sensor */
+
+    tofAvailable = TOF_Init();
+
+#if DEMO_MODE
+
+    UART_Print(
+        "\r\nACCELERATED DEMO ENABLED\r\n"
+        "Dream: 15 seconds\r\n"
+        "Sunrise: 30 seconds\r\n"
+        "Gesture: 60 seconds\r\n"
+    );
+
+#else
+
+    UART_Print(
+        "\r\nNORMAL RTC SCHEDULE ENABLED\r\n"
+    );
+
+#endif
+
+    SetDreamMode();
+
+    demoStartTick = HAL_GetTick();
+
+    lastPrintTick = HAL_GetTick();
+
+    lastLEDUpdateTick = HAL_GetTick();
+
+    LED_ApplyLighting();
+
+    UART_Print(
+        "\r\nDreamHalo initialized\r\n"
+    );
+
+    /* MAIN CONTROL LOOP */
+
+    while (1)
+    {
+        uint32_t now = HAL_GetTick();
+
+        uint8_t printDue = 0;
+
+        /* Update RTC once per second */
+
+        if (now - lastPrintTick >=
+            UART_UPDATE_MS)
+        {
+            lastPrintTick = now;
+
+            rtcValid =
+                RTC_GetClock(&rtcSeconds);
+
+            printDue = 1;
+        }
+
+        /* Determine operating mode */
+
+#if DEMO_MODE
+
+        UpdateDemoMode();
+
+#else
+
+        if (rtcValid)
+        {
+            UpdateNormalMode(rtcSeconds);
+        }
+        else
+        {
+            SetDreamMode();
+        }
+
+#endif
+
+        /* Read gesture sensor */
+
+        Gesture_Update(
+            lighting.mode == MODE_GESTURE
+        );
+
+        /* Apply gesture brightness */
+
+        if (lighting.mode == MODE_GESTURE)
+        {
+            SetGestureMode();
+        }
+
+        /* Refresh LEDs at 20 Hz */
+
+        if (now - lastLEDUpdateTick >=
+            LED_UPDATE_MS)
+        {
+            lastLEDUpdateTick = now;
+
+            LED_ApplyLighting();
+        }
+
+        /* Print UART diagnostics */
+
+        if (printDue)
+        {
+            PrintLightingState();
+        }
+
+        HAL_Delay(10);
+    }
+}
+
+/* ==================================================
+   SYSTEM CLOCK CONFIGURATION
+   80 MHz
+   ================================================== */
+
+void SystemClock_Config(void)
+{
+    RCC_OscInitTypeDef osc = {0};
+
+    RCC_ClkInitTypeDef clk = {0};
+
+    if (HAL_PWREx_ControlVoltageScaling(
+            PWR_REGULATOR_VOLTAGE_SCALE1)
+            != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    osc.OscillatorType =
+        RCC_OSCILLATORTYPE_HSI;
+
+    osc.HSIState = RCC_HSI_ON;
+
+    osc.HSICalibrationValue =
+        RCC_HSICALIBRATION_DEFAULT;
+
+    osc.PLL.PLLState = RCC_PLL_ON;
+
+    osc.PLL.PLLSource =
+        RCC_PLLSOURCE_HSI;
+
+    osc.PLL.PLLM = 1;
+
+    osc.PLL.PLLN = 10;
+
+    osc.PLL.PLLP = RCC_PLLP_DIV7;
+
+    osc.PLL.PLLQ = RCC_PLLQ_DIV2;
+
+    osc.PLL.PLLR = RCC_PLLR_DIV2;
+
+    if (HAL_RCC_OscConfig(&osc) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    clk.ClockType =
+        RCC_CLOCKTYPE_HCLK |
+        RCC_CLOCKTYPE_SYSCLK |
+        RCC_CLOCKTYPE_PCLK1 |
+        RCC_CLOCKTYPE_PCLK2;
+
+    clk.SYSCLKSource =
+        RCC_SYSCLKSOURCE_PLLCLK;
+
+    clk.AHBCLKDivider =
+        RCC_SYSCLK_DIV1;
+
+    clk.APB1CLKDivider =
+        RCC_HCLK_DIV1;
+
+    clk.APB2CLKDivider =
+        RCC_HCLK_DIV1;
+
+    if (HAL_RCC_ClockConfig(
+            &clk,
+            FLASH_LATENCY_4) != HAL_OK)
+    {
+        Error_Handler();
+    }
+}
+
+/* ==================================================
+   I2C1 INITIALIZATION
+   ================================================== */
+
+static void MX_I2C1_Init(void)
+{
+    hi2c1.Instance = I2C1;
+
+    hi2c1.Init.Timing = 0x10D19CE4;
+
+    hi2c1.Init.OwnAddress1 = 0;
+
+    hi2c1.Init.AddressingMode =
+        I2C_ADDRESSINGMODE_7BIT;
+
+    hi2c1.Init.DualAddressMode =
+        I2C_DUALADDRESS_DISABLE;
+
+    hi2c1.Init.OwnAddress2 = 0;
+
+    hi2c1.Init.OwnAddress2Masks =
+        I2C_OA2_NOMASK;
+
+    hi2c1.Init.GeneralCallMode =
+        I2C_GENERALCALL_DISABLE;
+
+    hi2c1.Init.NoStretchMode =
+        I2C_NOSTRETCH_DISABLE;
+
+    if (HAL_I2C_Init(&hi2c1) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    if (HAL_I2CEx_ConfigAnalogFilter(
+            &hi2c1,
+            I2C_ANALOGFILTER_ENABLE)
+            != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    if (HAL_I2CEx_ConfigDigitalFilter(
+            &hi2c1,
+            0) != HAL_OK)
+    {
+        Error_Handler();
+    }
+}
+
+/* ==================================================
+   TIM1 PWM INITIALIZATION
+   800 kHz
+   ================================================== */
+
+static void MX_TIM1_Init(void)
+{
+    TIM_ClockConfigTypeDef
+        clockConfig = {0};
+
+    TIM_MasterConfigTypeDef
+        masterConfig = {0};
+
+    TIM_OC_InitTypeDef
+        pwmConfig = {0};
+
+    TIM_BreakDeadTimeConfigTypeDef
+        breakConfig = {0};
+
+    htim1.Instance = TIM1;
+
+    htim1.Init.Prescaler = 0;
+
+    htim1.Init.CounterMode =
+        TIM_COUNTERMODE_UP;
+
+    htim1.Init.Period =
+        PWM_PERIOD - 1U;
+
+    htim1.Init.ClockDivision =
+        TIM_CLOCKDIVISION_DIV1;
+
+    htim1.Init.RepetitionCounter = 0;
+
+    htim1.Init.AutoReloadPreload =
+        TIM_AUTORELOAD_PRELOAD_ENABLE;
+
+    if (HAL_TIM_Base_Init(&htim1) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    clockConfig.ClockSource =
+        TIM_CLOCKSOURCE_INTERNAL;
+
+    if (HAL_TIM_ConfigClockSource(
+            &htim1,
+            &clockConfig) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    if (HAL_TIM_PWM_Init(&htim1) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    masterConfig.MasterOutputTrigger =
+        TIM_TRGO_RESET;
+
+    masterConfig.MasterOutputTrigger2 =
+        TIM_TRGO2_RESET;
+
+    masterConfig.MasterSlaveMode =
+        TIM_MASTERSLAVEMODE_DISABLE;
+
+    if (HAL_TIMEx_MasterConfigSynchronization(
+            &htim1,
+            &masterConfig) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    pwmConfig.OCMode = TIM_OCMODE_PWM1;
+
+    pwmConfig.Pulse = 0;
+
+    pwmConfig.OCPolarity =
+        TIM_OCPOLARITY_HIGH;
+
+    pwmConfig.OCNPolarity =
+        TIM_OCNPOLARITY_HIGH;
+
+    pwmConfig.OCFastMode =
+        TIM_OCFAST_DISABLE;
+
+    pwmConfig.OCIdleState =
+        TIM_OCIDLESTATE_RESET;
+
+    pwmConfig.OCNIdleState =
+        TIM_OCNIDLESTATE_RESET;
+
+    if (HAL_TIM_PWM_ConfigChannel(
+            &htim1,
+            &pwmConfig,
+            TIM_CHANNEL_1) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    breakConfig.OffStateRunMode =
+        TIM_OSSR_DISABLE;
+
+    breakConfig.OffStateIDLEMode =
+        TIM_OSSI_DISABLE;
+
+    breakConfig.LockLevel =
+        TIM_LOCKLEVEL_OFF;
+
+    breakConfig.DeadTime = 0;
+
+    breakConfig.BreakState =
+        TIM_BREAK_DISABLE;
+
+    breakConfig.BreakPolarity =
+        TIM_BREAKPOLARITY_HIGH;
+
+    breakConfig.BreakFilter = 0;
+
+    breakConfig.Break2State =
+        TIM_BREAK2_DISABLE;
+
+    breakConfig.Break2Polarity =
+        TIM_BREAK2POLARITY_HIGH;
+
+    breakConfig.Break2Filter = 0;
+
+    breakConfig.AutomaticOutput =
+        TIM_AUTOMATICOUTPUT_DISABLE;
+
+    if (HAL_TIMEx_ConfigBreakDeadTime(
+            &htim1,
+            &breakConfig) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    HAL_TIM_MspPostInit(&htim1);
+}
+
+/* ==================================================
+   DMA INITIALIZATION
+   ================================================== */
+
+static void MX_DMA_Init(void)
+{
+    __HAL_RCC_DMA1_CLK_ENABLE();
+
+    HAL_NVIC_SetPriority(
+        DMA1_Channel2_IRQn,
+        0,
+        0
+    );
+
+    HAL_NVIC_EnableIRQ(
+        DMA1_Channel2_IRQn
+    );
+}
+
+/* ==================================================
+   USART2 INITIALIZATION
+   ================================================== */
+
+static void MX_USART2_UART_Init(void)
+{
+    huart2.Instance = USART2;
+
+    huart2.Init.BaudRate = 115200;
+
+    huart2.Init.WordLength =
+        UART_WORDLENGTH_8B;
+
+    huart2.Init.StopBits =
+        UART_STOPBITS_1;
+
+    huart2.Init.Parity =
+        UART_PARITY_NONE;
+
+    huart2.Init.Mode =
+        UART_MODE_TX_RX;
+
+    huart2.Init.HwFlowCtl =
+        UART_HWCONTROL_NONE;
+
+    huart2.Init.OverSampling =
+        UART_OVERSAMPLING_16;
+
+    huart2.Init.OneBitSampling =
+        UART_ONE_BIT_SAMPLE_DISABLE;
+
+    huart2.AdvancedInit.AdvFeatureInit =
+        UART_ADVFEATURE_NO_INIT;
+
+    if (HAL_UART_Init(&huart2) != HAL_OK)
+    {
+        Error_Handler();
+    }
+}
+
+/* ==================================================
+   GPIO INITIALIZATION
+   ================================================== */
+
+static void MX_GPIO_Init(void)
+{
+    __HAL_RCC_GPIOC_CLK_ENABLE();
+
+    __HAL_RCC_GPIOH_CLK_ENABLE();
+
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+}
+
+/* ==================================================
+   ERROR HANDLER
+   ================================================== */
+
+void Error_Handler(void)
+{
+    __disable_irq();
+
+    while (1)
+    {
+    }
+}
+
+#ifdef USE_FULL_ASSERT
+
+void assert_failed(
+    uint8_t *file,
+    uint32_t line)
+{
+    (void)file;
+    (void)line;
+}
+
+#endif
